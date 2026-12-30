@@ -126,13 +126,13 @@ var int   barsHeld      = 0
 
 posSize = strategy.position_size
 
-// Detect fresh fill
+// Detect fresh fill (exclude pre-fill intrabar high/low; use post-fill close only)
 if posSize != 0 and posSize[1] == 0
     entryPx      := strategy.position_avg_price
     entryAtr     := nz(pendingAtr, atr14)
     activeHardSl := posSize > 0 ? entryPx - hardSlAtr * entryAtr : entryPx + hardSlAtr * entryAtr
-    peakHigh     := high
-    troughLow    := low
+    peakHigh     := math.max(entryPx, close)
+    troughLow    := math.min(entryPx, close)
     trailActive  := false
     trailLevel   := na
     barsHeld     := 1
@@ -167,13 +167,16 @@ if posSize > 0
         barsHeld += 1
         peakHigh := math.max(nz(peakHigh, high), high)
 
-    // Activate +1R Chandelier trail
-    if not trailActive and high >= entryPx + hardSlAtr * entryAtr
+    rDist = hardSlAtr * entryAtr
+    mfeR  = rDist > 0 ? (peakHigh - entryPx) / rDist : 0.0
+
+    // Activate +1R Chandelier trail (using post-fill peakHigh, monotonic >= activeHardSl)
+    if not trailActive and mfeR >= 1.0
         trailActive := true
 
     if trailActive
         newTrail = peakHigh - trailAtr * atr14
-        trailLevel := na(trailLevel) ? newTrail : math.max(trailLevel, newTrail)
+        trailLevel := na(trailLevel) ? math.max(activeHardSl, newTrail) : math.max(trailLevel, newTrail)
 
     // Layer 1: Live intrabar exchange-side hard stop (always active)
     hardSlMsg = makePayload("exit", "sell", "stop_market", math.abs(posSize), activeHardSl, activeHardSl, "hard_sl")
@@ -188,8 +191,8 @@ if posSize > 0
         trailMsg = makePayload("exit", "sell", "market", math.abs(posSize), close, activeHardSl, "close_trail")
         strategy.close("Long LiqMom", comment = "Close-Trail", alert_message = trailMsg)
 
-    // Layer 3: 48H Time-Stop
-    if barsHeld >= timeStopBars
+    // Layer 3: 48H Stagnant Time-Stop (only exits if MFE < +0.5R; winning runners keep riding)
+    if barsHeld >= timeStopBars and mfeR < 0.5
         tsMsg = makePayload("exit", "sell", "market", math.abs(posSize), close, activeHardSl, "time_stop_48h")
         strategy.close("Long LiqMom", comment = "Time-Stop 48H", alert_message = tsMsg)
 
@@ -198,13 +201,16 @@ if posSize < 0
         barsHeld += 1
         troughLow := math.min(nz(troughLow, low), low)
 
-    // Activate +1R Chandelier trail
-    if not trailActive and low <= entryPx - hardSlAtr * entryAtr
+    rDist = hardSlAtr * entryAtr
+    mfeR  = rDist > 0 ? (entryPx - troughLow) / rDist : 0.0
+
+    // Activate +1R Chandelier trail (using post-fill troughLow, monotonic <= activeHardSl)
+    if not trailActive and mfeR >= 1.0
         trailActive := true
 
     if trailActive
         newTrail = troughLow + trailAtr * atr14
-        trailLevel := na(trailLevel) ? newTrail : math.min(trailLevel, newTrail)
+        trailLevel := na(trailLevel) ? math.min(activeHardSl, newTrail) : math.min(trailLevel, newTrail)
 
     // Layer 1: Live intrabar exchange-side hard stop (always active)
     hardSlMsg = makePayload("exit", "buy", "stop_market", math.abs(posSize), activeHardSl, activeHardSl, "hard_sl")
@@ -219,8 +225,8 @@ if posSize < 0
         trailMsg = makePayload("exit", "buy", "market", math.abs(posSize), close, activeHardSl, "close_trail")
         strategy.close("Short LiqMom", comment = "Close-Trail", alert_message = trailMsg)
 
-    // Layer 3: 48H Time-Stop
-    if barsHeld >= timeStopBars
+    // Layer 3: 48H Stagnant Time-Stop (only exits if MFE < +0.5R; winning runners keep riding)
+    if barsHeld >= timeStopBars and mfeR < 0.5
         tsMsg = makePayload("exit", "buy", "market", math.abs(posSize), close, activeHardSl, "time_stop_48h")
         strategy.close("Short LiqMom", comment = "Time-Stop 48H", alert_message = tsMsg)
 
