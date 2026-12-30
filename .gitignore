@@ -1,0 +1,31 @@
+# Secrets & Credentials (NEVER commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.ppk
+id_rsa*
+id_ed25519*
+
+# Bot Runtime State & Logs
+state.db
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# Python Virtual Environments & Cache
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

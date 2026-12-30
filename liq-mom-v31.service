@@ -1,0 +1,17 @@
+[Unit]
+Description=Liquidation Momentum v3.1 BTCUSD 4H+6H Trading Bot (Delta Exchange India)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/liq-mom-v31
+ExecStart=/opt/liq-mom-v31/venv/bin/python /opt/liq-mom-v31/bot.py
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

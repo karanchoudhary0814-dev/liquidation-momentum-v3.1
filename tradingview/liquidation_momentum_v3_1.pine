@@ -1,0 +1,316 @@
+// This Pine Script™ code is subject to the terms of the MIT License
+// © 2026 Karan Choudhary — Liquidation Momentum v3.1 (Pure BTC 4H + 6H)
+
+//@version=6
+strategy(
+    title                 = "Liquidation Momentum v3.1 [Pure BTC 4H+6H]",
+    shorttitle            = "Liq-Mom v3.1",
+    overlay               = true,
+    initial_capital       = 10000,
+    default_qty_type      = strategy.fixed,
+    default_qty_value     = 0,
+    commission_type       = strategy.commission.percent,
+    commission_value      = 0.02,   // Maker fee assumption (~2 bps) for 0.15xATR limit entries
+    slippage              = 1,
+    calc_on_every_tick    = false,
+    process_orders_on_close = false,
+    margin_long           = 33.33,  // 3x max leverage cap
+    margin_short          = 33.33
+)
+
+// ============================================================================
+// 1. INPUTS & RISK PROFILES
+// ============================================================================
+grpRisk = "Risk & Portfolio Profile"
+riskProfile = input.string(
+    "v3.1 Pure BTC Half Risk",
+    "Risk Profile",
+    options = ["v3.1 Pure BTC Half Risk", "Micro-Live (20% Size)", "Custom"],
+    group   = grpRisk
+)
+customLongRisk  = input.float(0.75,  "Custom Long Risk %",  minval = 0.05, maxval = 5.0, step = 0.05, group = grpRisk)
+customShortRisk = input.float(0.525, "Custom Short Risk %", minval = 0.05, maxval = 5.0, step = 0.025, group = grpRisk)
+maxLevPerSleeve = input.float(1.5,   "Max Leverage per Sleeve (Combined 4H+6H <= 3x)", minval = 0.5, maxval = 3.0, step = 0.25, group = grpRisk)
+
+grpSig = "Signal & Regime Filters (v3.1 Audited Defaults)"
+zThresh    = input.float(2.0,   "24H Return Z-Score Threshold", minval = 1.0, maxval = 4.0, step = 0.1, group = grpSig)
+volMult    = input.float(1.5,   "Volume Spike Multiplier (vs 20-SMA)", minval = 0.5, maxval = 5.0, step = 0.1, group = grpSig)
+rhoMin     = input.float(-0.05, "Min Lag-1 Autocorrelation (60-bar)", minval = -0.5, maxval = 0.5, step = 0.05, group = grpSig)
+emaLen     = input.int(200,     "Trend EMA Length", minval = 50, maxval = 500, group = grpSig)
+maxEmaDist = input.float(0.15,  "Max Distance from EMA200 (Fraction)", minval = 0.05, maxval = 0.50, step = 0.01, group = grpSig)
+maxAtrPct  = input.float(0.030, "Max ATR% Cap (Pure BTC = 0.030)", minval = 0.01, maxval = 0.10, step = 0.005, group = grpSig)
+
+grpExec = "Execution & Exits (v3.1 Fixes)"
+useLimitPullback = input.bool(true, "Use 0.15xATR Maker Limit Pullback (1-Bar Expiry)", group = grpExec)
+limitPullbackAtr = input.float(0.15, "Limit Pullback (x ATR)", minval = 0.0, maxval = 0.5, step = 0.05, group = grpExec)
+hardSlAtr        = input.float(2.0,  "Initial Hard Stop (x ATR, Intrabar)", minval = 0.5, maxval = 5.0, step = 0.25, group = grpExec)
+trailAtr         = input.float(3.0,  "Chandelier Trail (x ATR, Close-Confirmed at +1R)", minval = 1.0, maxval = 6.0, step = 0.25, group = grpExec)
+useCloseTrail    = input.bool(true,  "Close-Confirmed Chandelier Trail", group = grpExec)
+showHud          = input.bool(true,  "Show Top-Right HUD", group = grpExec)
+
+// ============================================================================
+// 2. AUTO-SCALED TIMEFRAME MATH (4H: L=6, TS=12 | 6H: L=4, TS=8)
+// ============================================================================
+tfSec        = timeframe.in_seconds()
+tfHours      = math.max(1.0, tfSec / 3600.0)
+retLen       = math.max(1, int(math.round(24.0 / tfHours)))
+timeStopBars = math.max(1, int(math.round(48.0 / tfHours)))
+sleeveLabel  = str.tostring(int(math.round(tfHours))) + "H"
+
+longRiskPct = switch riskProfile
+    "v3.1 Pure BTC Half Risk" => 0.0075
+    "Micro-Live (20% Size)"   => 0.0015
+    => customLongRisk / 100.0
+
+shortRiskPct = switch riskProfile
+    "v3.1 Pure BTC Half Risk" => 0.00525
+    "Micro-Live (20% Size)"   => 0.00105
+    => customShortRisk / 100.0
+
+// ============================================================================
+// 3. INDICATORS (100% PARITY WITH strategy.py)
+// ============================================================================
+atr14    = ta.atr(14)
+atrPct   = atr14 / close
+volSma   = ta.sma(volume, 20)
+volRatio = volSma > 0 ? volume / volSma : 0.0
+ema200   = ta.ema(close, emaLen)
+emaDist  = ema200 > 0 ? math.abs(close - ema200) / ema200 : 1.0
+
+ret1   = bar_index > 0 and close[1] > 0 ? (close - close[1]) / close[1] : 0.0
+rho1   = ta.correlation(ret1, ret1[1], 60)
+
+retL   = bar_index >= retLen and close[retLen] > 0 ? (close - close[retLen]) / close[retLen] : na
+retAvg = ta.sma(retL, 60)
+retStd = ta.stdev(retL, 60)  // Population stdev (ddof=0) matching strategy.py
+zScore = not na(retStd) and retStd > 0 ? (retL - retAvg) / retStd : 0.0
+
+// ============================================================================
+// 4. SIGNAL CONDITIONS
+// ============================================================================
+baseOk = (
+    bar_index >= 220 and
+    volRatio >= volMult and
+    not na(rho1) and rho1 >= rhoMin and
+    emaDist <= maxEmaDist and
+    atrPct <= maxAtrPct
+)
+
+longSignal  = baseOk and zScore >=  zThresh and close > ema200
+shortSignal = baseOk and zScore <= -zThresh and close < ema200
+
+// ============================================================================
+// 5. WEBHOOK JSON HELPER
+// ============================================================================
+makePayload(string action, string side, string orderType, float qtyVal, float pxVal, float slVal, string noteText) =>
+    '{"strategy":"LIQ_MOM_V31","sleeve":"' + sleeveLabel + '","symbol":"' + syminfo.ticker + '","action":"' + action + '","side":"' + side + '","order_type":"' + orderType + '","qty":' + str.tostring(qtyVal, "#.######") + ',"price":' + str.tostring(pxVal, "#.##") + ',"hard_sl":' + str.tostring(slVal, "#.##") + ',"note":"' + noteText + '"}'
+
+// ============================================================================
+// 6. STATE MANAGEMENT (1-BAR LIMIT EXPIRY + HARD SL + CLOSE-CONFIRMED TRAIL)
+// ============================================================================
+var bool  pendingActive = false
+var string pendingSide  = ""
+var float pendingLimit  = na
+var float pendingHardSl = na
+var float pendingAtr    = na
+var int   pendingBarIdx = na
+
+var float entryPx       = na
+var float entryAtr      = na
+var float activeHardSl  = na
+var float peakHigh      = na
+var float troughLow     = na
+var bool  trailActive   = false
+var float trailLevel    = na
+var int   barsHeld      = 0
+
+posSize = strategy.position_size
+
+// Detect fresh fill
+if posSize != 0 and posSize[1] == 0
+    entryPx      := strategy.position_avg_price
+    entryAtr     := nz(pendingAtr, atr14)
+    activeHardSl := posSize > 0 ? entryPx - hardSlAtr * entryAtr : entryPx + hardSlAtr * entryAtr
+    peakHigh     := high
+    troughLow    := low
+    trailActive  := false
+    trailLevel   := na
+    barsHeld     := 1
+    pendingActive := false
+    pendingSide   := ""
+    pendingLimit  := na
+
+// Reset when flat
+if posSize == 0 and posSize[1] != 0
+    entryPx      := na
+    entryAtr     := na
+    activeHardSl := na
+    peakHigh     := na
+    troughLow    := na
+    trailActive  := false
+    trailLevel   := na
+    barsHeld     := 0
+
+// Cancel unfilled limit order after 1 bar
+if pendingActive and posSize == 0 and bar_index > pendingBarIdx
+    strategy.cancel("Long LiqMom")
+    strategy.cancel("Short LiqMom")
+    pendingActive := false
+    pendingSide   := ""
+    pendingLimit  := na
+
+// ============================================================================
+// 7. POSITION MANAGEMENT & EXITS
+// ============================================================================
+if posSize > 0
+    if posSize[1] > 0
+        barsHeld += 1
+        peakHigh := math.max(nz(peakHigh, high), high)
+
+    // Activate +1R Chandelier trail
+    if not trailActive and high >= entryPx + hardSlAtr * entryAtr
+        trailActive := true
+
+    if trailActive
+        newTrail = peakHigh - trailAtr * atr14
+        trailLevel := na(trailLevel) ? newTrail : math.max(trailLevel, newTrail)
+
+    // Layer 1: Live intrabar exchange-side hard stop (always active)
+    hardSlMsg = makePayload("exit", "sell", "stop_market", math.abs(posSize), activeHardSl, activeHardSl, "hard_sl")
+    if useCloseTrail
+        strategy.exit("Long HardSL", from_entry = "Long LiqMom", stop = activeHardSl, alert_message = hardSlMsg)
+    else
+        effStop = trailActive and not na(trailLevel) ? math.max(activeHardSl, trailLevel) : activeHardSl
+        strategy.exit("Long Stop", from_entry = "Long LiqMom", stop = effStop, alert_message = hardSlMsg)
+
+    // Layer 2: Close-confirmed Chandelier trail exit
+    if useCloseTrail and trailActive and not na(trailLevel) and close <= trailLevel
+        trailMsg = makePayload("exit", "sell", "market", math.abs(posSize), close, activeHardSl, "close_trail")
+        strategy.close("Long LiqMom", comment = "Close-Trail", alert_message = trailMsg)
+
+    // Layer 3: 48H Time-Stop
+    if barsHeld >= timeStopBars
+        tsMsg = makePayload("exit", "sell", "market", math.abs(posSize), close, activeHardSl, "time_stop_48h")
+        strategy.close("Long LiqMom", comment = "Time-Stop 48H", alert_message = tsMsg)
+
+if posSize < 0
+    if posSize[1] < 0
+        barsHeld += 1
+        troughLow := math.min(nz(troughLow, low), low)
+
+    // Activate +1R Chandelier trail
+    if not trailActive and low <= entryPx - hardSlAtr * entryAtr
+        trailActive := true
+
+    if trailActive
+        newTrail = troughLow + trailAtr * atr14
+        trailLevel := na(trailLevel) ? newTrail : math.min(trailLevel, newTrail)
+
+    // Layer 1: Live intrabar exchange-side hard stop (always active)
+    hardSlMsg = makePayload("exit", "buy", "stop_market", math.abs(posSize), activeHardSl, activeHardSl, "hard_sl")
+    if useCloseTrail
+        strategy.exit("Short HardSL", from_entry = "Short LiqMom", stop = activeHardSl, alert_message = hardSlMsg)
+    else
+        effStop = trailActive and not na(trailLevel) ? math.min(activeHardSl, trailLevel) : activeHardSl
+        strategy.exit("Short Stop", from_entry = "Short LiqMom", stop = effStop, alert_message = hardSlMsg)
+
+    // Layer 2: Close-confirmed Chandelier trail exit
+    if useCloseTrail and trailActive and not na(trailLevel) and close >= trailLevel
+        trailMsg = makePayload("exit", "buy", "market", math.abs(posSize), close, activeHardSl, "close_trail")
+        strategy.close("Short LiqMom", comment = "Close-Trail", alert_message = trailMsg)
+
+    // Layer 3: 48H Time-Stop
+    if barsHeld >= timeStopBars
+        tsMsg = makePayload("exit", "buy", "market", math.abs(posSize), close, activeHardSl, "time_stop_48h")
+        strategy.close("Short LiqMom", comment = "Time-Stop 48H", alert_message = tsMsg)
+
+// ============================================================================
+// 8. NEW ENTRIES (WHEN FLAT & NO PENDING ORDER)
+// ============================================================================
+calcQty(float riskPct, float entryPriceEst, float atrVal) =>
+    stopDist = hardSlAtr * atrVal
+    eq = strategy.equity
+    if eq <= 0 or entryPriceEst <= 0 or stopDist <= 0
+        0.0
+    else
+        qtyRisk = (eq * riskPct) / stopDist
+        qtyLev  = (eq * maxLevPerSleeve) / entryPriceEst
+        math.min(qtyRisk, qtyLev)
+
+if posSize == 0 and not pendingActive
+    if longSignal
+        limPx  = useLimitPullback ? close - limitPullbackAtr * atr14 : close
+        slPx   = limPx - hardSlAtr * atr14
+        qty    = calcQty(longRiskPct, limPx, atr14)
+        if qty > 0
+            ordType = useLimitPullback ? "limit_post_only" : "market"
+            msg     = makePayload("entry", "buy", ordType, qty, limPx, slPx, "z_cascade_long")
+            if useLimitPullback
+                strategy.entry("Long LiqMom", strategy.long, qty = qty, limit = limPx, alert_message = msg)
+                pendingActive := true
+                pendingSide   := "LONG"
+                pendingLimit  := limPx
+                pendingHardSl := slPx
+                pendingAtr    := atr14
+                pendingBarIdx := bar_index
+            else
+                strategy.entry("Long LiqMom", strategy.long, qty = qty, alert_message = msg)
+                pendingAtr    := atr14
+
+    else if shortSignal
+        limPx  = useLimitPullback ? close + limitPullbackAtr * atr14 : close
+        slPx   = limPx + hardSlAtr * atr14
+        qty    = calcQty(shortRiskPct, limPx, atr14)
+        if qty > 0
+            ordType = useLimitPullback ? "limit_post_only" : "market"
+            msg     = makePayload("entry", "sell", ordType, qty, limPx, slPx, "z_cascade_short")
+            if useLimitPullback
+                strategy.entry("Short LiqMom", strategy.short, qty = qty, limit = limPx, alert_message = msg)
+                pendingActive := true
+                pendingSide   := "SHORT"
+                pendingLimit  := limPx
+                pendingHardSl := slPx
+                pendingAtr    := atr14
+                pendingBarIdx := bar_index
+            else
+                strategy.entry("Short LiqMom", strategy.short, qty = qty, alert_message = msg)
+                pendingAtr    := atr14
+
+// ============================================================================
+// 9. VISUALS & TOP-RIGHT HUD
+// ============================================================================
+plot(ema200, "EMA 200", color = color.new(color.orange, 25), linewidth = 2)
+plot(posSize != 0 ? activeHardSl : na, "Hard Stop (2xATR)", color = color.new(color.red, 0), style = plot.style_linebr, linewidth = 2)
+plot(posSize != 0 and trailActive ? trailLevel : na, "Close-Trail (3xATR)", color = color.new(color.aqua, 0), style = plot.style_linebr, linewidth = 2)
+plot(pendingActive and posSize == 0 ? pendingLimit : na, "Pending Limit (0.15xATR)", color = color.new(color.yellow, 15), style = plot.style_linebr, linewidth = 1)
+
+if showHud and barstate.islast
+    var table hud = table.new(position.top_right, 2, 8, bgcolor = color.new(#0f172a, 12), border_color = color.new(#334155, 0), border_width = 1)
+    statusTxt = posSize > 0 ? (trailActive ? "LONG ★ TRAIL" : "LONG") :
+                posSize < 0 ? (trailActive ? "SHORT ★ TRAIL" : "SHORT") :
+                pendingActive ? ("PENDING LIMIT " + pendingSide) : "FLAT"
+    statusCol = posSize > 0 ? color.lime : posSize < 0 ? color.red : pendingActive ? color.yellow : color.silver
+
+    table.cell(hud, 0, 0, "Liq-Mom v3.1", text_color = color.white, text_size = size.small, bgcolor = color.new(#1e293b, 0))
+    table.cell(hud, 1, 0, sleeveLabel + " (L=" + str.tostring(retLen) + ", TS=" + str.tostring(timeStopBars) + ")", text_color = color.aqua, text_size = size.small, bgcolor = color.new(#1e293b, 0))
+
+    table.cell(hud, 0, 1, "Profile", text_color = color.silver, text_size = size.tiny)
+    table.cell(hud, 1, 1, riskProfile, text_color = color.white, text_size = size.tiny)
+
+    table.cell(hud, 0, 2, "Status", text_color = color.silver, text_size = size.tiny)
+    table.cell(hud, 1, 2, statusTxt, text_color = statusCol, text_size = size.tiny)
+
+    table.cell(hud, 0, 3, "Z-Score (24H)", text_color = color.silver, text_size = size.tiny)
+    table.cell(hud, 1, 3, str.tostring(zScore, "#.##"), text_color = math.abs(zScore) >= zThresh ? color.yellow : color.white, text_size = size.tiny)
+
+    table.cell(hud, 0, 4, "Vol Ratio", text_color = color.silver, text_size = size.tiny)
+    table.cell(hud, 1, 4, str.tostring(volRatio, "#.##") + "x", text_color = volRatio >= volMult ? color.lime : color.white, text_size = size.tiny)
+
+    table.cell(hud, 0, 5, "Rho(1)", text_color = color.silver, text_size = size.tiny)
+    table.cell(hud, 1, 5, str.tostring(rho1, "#.##"), text_color = rho1 >= rhoMin ? color.lime : color.orange, text_size = size.tiny)
+
+    table.cell(hud, 0, 6, "ATR%", text_color = color.silver, text_size = size.tiny)
+    table.cell(hud, 1, 6, str.tostring(atrPct * 100.0, "#.##") + "%", text_color = atrPct <= maxAtrPct ? color.lime : color.red, text_size = size.tiny)
+
+    table.cell(hud, 0, 7, "Execution", text_color = color.silver, text_size = size.tiny)
+    table.cell(hud, 1, 7, (useLimitPullback ? "0.15ATR Lim" : "Market") + " | " + (useCloseTrail ? "Close-Trail" : "Intrabar"), text_color = color.aqua, text_size = size.tiny)
