@@ -31,8 +31,8 @@ Open [`notebooks/Liquidation_Momentum_v3_1_Realistic_Backtest.ipynb`](notebooks/
 
 1. Clone this repository:
    ```powershell
-   git clone <YOUR_REPO_URL>
-   cd liq-mom-v31
+   git clone https://github.com/karanchoudhary0814-dev/liquidation-momentum-v3.1.git
+   cd liquidation-momentum-v3.1
    ```
 2. In **Delta Exchange India**, create a **dedicated sub-account** (or start on `demo.delta.exchange`), set `BTCUSD` leverage to **`≤ 3×`**, and create an API key with **`Read Data` + `Trading`** permissions (never enable Withdrawals).
    - Whitelist your IPv4 address (check via `curl ifconfig.me`).
