@@ -87,13 +87,24 @@ class StateStore:
                 hard_sl REAL DEFAULT 0,
                 peak_fav REAL DEFAULT 0,
                 trail_active INTEGER DEFAULT 0,
+                trail_sl REAL DEFAULT 0,
                 bars_held INTEGER DEFAULT 0,
+                entry_bar_time INTEGER DEFAULT 0,
                 pending_order_id INTEGER,
                 pending_bar_time INTEGER DEFAULT 0,
                 last_processed_bar INTEGER DEFAULT 0
             )
             """
         )
+        # Safe online migration for existing state.db files
+        existing_cols = {
+            row["name"] for row in cur.execute("PRAGMA table_info(sleeves)").fetchall()
+        }
+        if "trail_sl" not in existing_cols:
+            cur.execute("ALTER TABLE sleeves ADD COLUMN trail_sl REAL DEFAULT 0")
+        if "entry_bar_time" not in existing_cols:
+            cur.execute("ALTER TABLE sleeves ADD COLUMN entry_bar_time INTEGER DEFAULT 0")
+
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS meta (
@@ -128,7 +139,9 @@ class StateStore:
             "hard_sl": 0.0,
             "peak_fav": 0.0,
             "trail_active": 0,
+            "trail_sl": 0.0,
             "bars_held": 0,
+            "entry_bar_time": 0,
             "pending_order_id": None,
             "pending_bar_time": 0,
         }
@@ -159,6 +172,13 @@ class LiqMomBot:
         self.dry_run = os.getenv("DRY_RUN", "true").strip().lower() in ("1", "true", "yes")
         self.max_leverage = float(os.getenv("MAX_LEVERAGE", "3"))
         self.db_path = os.getenv("STATE_DB_PATH", "state.db").strip()
+        raw_sleeves = os.getenv("ACTIVE_SLEEVES", "4h,6h").strip().lower()
+        self.active_sleeves = tuple(
+            s.strip() for s in raw_sleeves.split(",") if s.strip()
+        )
+        for tf in self.active_sleeves:
+            if tf not in SLEEVES:
+                raise ValueError(f"Unknown sleeve '{tf}' in ACTIVE_SLEEVES. Use: {list(SLEEVES)}")
 
         if self.risk_mode not in RISK_PROFILES:
             raise ValueError(f"Unknown RISK_MODE '{self.risk_mode}'. Use: {list(RISK_PROFILES)}")
@@ -246,7 +266,9 @@ class LiqMomBot:
                 entry_price=avg_px,
                 peak_fav=avg_px,
                 trail_active=0,
+                trail_sl=0.0,
                 bars_held=0,
+                entry_bar_time=latest_bar_time,
                 pending_order_id=None,
             )
             self.notifier.send(
@@ -276,7 +298,9 @@ class LiqMomBot:
                     entry_price=avg_px,
                     peak_fav=avg_px,
                     trail_active=0,
+                    trail_sl=0.0,
                     bars_held=0,
+                    entry_bar_time=latest_bar_time,
                     pending_order_id=None,
                 )
                 self.notifier.send(
@@ -289,18 +313,54 @@ class LiqMomBot:
 
         return state
 
+    def _has_open_stop_near(self, hard_sl: float, close_side: str) -> bool:
+        """Return True if Delta still has an open stop-loss order matching this sleeve's hard_sl."""
+        tol = max(self.tick_size * 2.0, 1.0)
+        for o in self.client.get_open_orders(self.product_id):
+            if str(o.get("side", "")).lower() != close_side:
+                continue
+            stop_px_raw = o.get("stop_price")
+            if stop_px_raw is None:
+                continue
+            try:
+                stop_px = float(stop_px_raw)
+            except (TypeError, ValueError):
+                continue
+            if abs(stop_px - hard_sl) <= tol:
+                return True
+        return False
+
     def _check_exchange_stop_out(self, tf: str, state: Dict[str, Any]) -> Dict[str, Any]:
         """If the exchange-side 2xATR hard stop already closed our position, sync back to FLAT."""
         if state["status"] != "OPEN" or self.dry_run:
             return state
         pos = self.client.get_position(self.product_id)
         net_size = int(pos.get("size", 0)) if pos else 0
-        if net_size == 0:
+        side = state["side"]
+        wrong_sign = (side == "buy" and net_size <= 0) or (side == "sell" and net_size >= 0)
+        if net_size == 0 or wrong_sign:
             self.notifier.send(
-                f"🛡️ <b>[{tf.upper()}] Exchange Hard Stop Hit</b> (position flat on Delta) -> syncing FLAT"
+                f"🛡️ <b>[{tf.upper()}] Exchange Hard Stop Hit</b> (position flat/flipped on Delta) -> syncing FLAT"
             )
             self.store.reset_sleeve_flat(tf)
             return self.store.get_sleeve(tf)
+
+        # Multi-sleeve check: if total expected same-side lots > live net_size, verify our bracket stop
+        expected_same_side = sum(
+            int(self.store.get_sleeve(s)["size_lots"])
+            for s in self.active_sleeves
+            if self.store.get_sleeve(s)["status"] == "OPEN"
+            and self.store.get_sleeve(s)["side"] == side
+        )
+        if abs(net_size) < expected_same_side:
+            close_side = "sell" if side == "buy" else "buy"
+            if not self._has_open_stop_near(float(state["hard_sl"]), close_side):
+                self.notifier.send(
+                    f"🛡️ <b>[{tf.upper()}] Exchange Hard Stop Hit</b> "
+                    f"(live net={net_size}, expected={expected_same_side}, bracket SL gone) -> syncing FLAT"
+                )
+                self.store.reset_sleeve_flat(tf)
+                return self.store.get_sleeve(tf)
         return state
 
     def process_sleeve(self, tf: str, force: bool = False) -> None:
@@ -327,38 +387,67 @@ class LiqMomBot:
         state = self._reconcile_pending_order(tf, state, sig.bar_time)
         state = self._check_exchange_stop_out(tf, state)
 
-        # 2. Manage OPEN sleeve: +1R Close-Confirmed 3xATR Chandelier Trail & 48H Time-Stop
+        # 2. Manage OPEN sleeve: +1R Close-Confirmed Monotonic 3xATR Trail & 48H Stagnant Time-Stop
         if state["status"] == "OPEN":
             bars_held = int(state["bars_held"]) + 1
             entry_px = float(state["entry_price"])
             atr_e = float(state["atr_entry"])
+            hard_sl = float(state["hard_sl"])
             r_dist = cfg.hard_sl_atr * atr_e
             side = state["side"]
             peak_fav = float(state["peak_fav"])
             trail_active = bool(state["trail_active"])
+            prev_trail_sl = float(state.get("trail_sl") or 0.0)
+            just_filled = int(state.get("entry_bar_time") or 0) == sig.bar_time
 
+            # Exclude unverified pre-fill intrabar high/low on the fill bar (use post-fill close only)
             if side == "buy":
-                peak_fav = max(peak_fav, sig.high)
-                if not trail_active and (peak_fav - entry_px) >= r_dist:
+                bar_fav = sig.close if just_filled else sig.high
+                peak_fav = max(peak_fav, bar_fav)
+                mfe_r = (peak_fav - entry_px) / r_dist if r_dist > 0 else 0.0
+                if not trail_active and mfe_r >= 1.0:
                     trail_active = True
-                trail_px = peak_fav - cfg.trail_atr * sig.atr
-                hit_trail = trail_active and (sig.close <= trail_px)
+                if trail_active:
+                    cand_trail = peak_fav - cfg.trail_atr * sig.atr
+                    trail_sl = max(prev_trail_sl, cand_trail) if prev_trail_sl > 0 else max(hard_sl, cand_trail)
+                else:
+                    trail_sl = prev_trail_sl
+                hit_trail = trail_active and (trail_sl > 0) and (sig.close <= trail_sl)
             else:
-                peak_fav = min(peak_fav, sig.low)
-                if not trail_active and (entry_px - peak_fav) >= r_dist:
+                bar_fav = sig.close if just_filled else sig.low
+                peak_fav = min(peak_fav, bar_fav)
+                mfe_r = (entry_px - peak_fav) / r_dist if r_dist > 0 else 0.0
+                if not trail_active and mfe_r >= 1.0:
                     trail_active = True
-                trail_px = peak_fav + cfg.trail_atr * sig.atr
-                hit_trail = trail_active and (sig.close >= trail_px)
+                if trail_active:
+                    cand_trail = peak_fav + cfg.trail_atr * sig.atr
+                    trail_sl = min(prev_trail_sl, cand_trail) if prev_trail_sl > 0 else min(hard_sl, cand_trail)
+                else:
+                    trail_sl = prev_trail_sl
+                hit_trail = trail_active and (trail_sl > 0) and (sig.close >= trail_sl)
 
-            hit_time_stop = bars_held >= cfg.time_stop_bars
+            # 48H time-stop ONLY exits stagnant trades (MFE < +0.5R); winning runners keep riding
+            hit_time_stop = (bars_held >= cfg.time_stop_bars) and (mfe_r < 0.5)
 
             if hit_trail or hit_time_stop:
-                reason = "Close-Trail (3xATR)" if hit_trail else f"48H Time-Stop ({bars_held} bars)"
+                reason = (
+                    f"Close-Trail (3xATR @ ${trail_sl:,.1f})"
+                    if hit_trail
+                    else f"48H Stagnant Time-Stop ({bars_held} bars, MFE={mfe_r:.2f}R)"
+                )
                 close_side = "sell" if side == "buy" else "buy"
                 lots = int(state["size_lots"])
                 cid = f"lm31_{tf}_x_{sig.bar_time}"
                 if not self.dry_run:
-                    self.client.place_reduce_only_market(self.product_id, close_side, lots, cid)
+                    pos = self.client.get_position(self.product_id)
+                    net_size = int(pos.get("size", 0)) if pos else 0
+                    same_dir = (side == "buy" and net_size > 0) or (side == "sell" and net_size < 0)
+                    close_lots = min(lots, abs(net_size)) if same_dir else 0
+                    if close_lots > 0:
+                        self.client.place_reduce_only_market(self.product_id, close_side, close_lots, cid)
+                    else:
+                        logger.warning("[%s] Live position already flat/mismatched (net=%d); skipping exit order.", tf, net_size)
+                    lots = close_lots
                 self.notifier.send(
                     f"🏁 <b>[{tf.upper()}] EXIT ({reason})</b>\n"
                     f"Closed {side.upper()} {lots} lots @ ~${sig.close:,.1f} (Entry ${entry_px:,.1f})\n"
@@ -371,12 +460,13 @@ class LiqMomBot:
                     tf,
                     peak_fav=peak_fav,
                     trail_active=1 if trail_active else 0,
+                    trail_sl=trail_sl,
                     bars_held=bars_held,
                     last_processed_bar=sig.bar_time,
                 )
                 logger.info(
-                    "[%s] Holding %s %d lots | bar %d/%d | peak=%.1f | trail_active=%s (trail=%.1f)",
-                    tf, side, state["size_lots"], bars_held, cfg.time_stop_bars, peak_fav, trail_active, trail_px,
+                    "[%s] Holding %s %d lots | bar %d/%d | peak=%.1f | MFE=%.2fR | trail_active=%s (trail=%.1f)",
+                    tf, side, state["size_lots"], bars_held, cfg.time_stop_bars, peak_fav, mfe_r, trail_active, trail_sl,
                 )
                 return
 
@@ -386,6 +476,20 @@ class LiqMomBot:
                 logger.warning("[%s] Signal %s suppressed by drawdown kill-switch.", tf, sig.signal_side)
                 self.store.update_sleeve(tf, last_processed_bar=sig.bar_time)
                 return
+
+            # Prevent Delta single-account position netting if another active sleeve is open/pending on opposite side
+            if len(self.active_sleeves) > 1:
+                for other_tf in self.active_sleeves:
+                    if other_tf == tf:
+                        continue
+                    other = self.store.get_sleeve(other_tf)
+                    if other["status"] in ("OPEN", "PENDING") and other["side"] and other["side"] != sig.signal_side:
+                        self.notifier.send(
+                            f"⚠️ <b>[{tf.upper()}] Opposing {sig.signal_side.upper()} signal skipped</b>\n"
+                            f"[{other_tf.upper()}] is {other['status']} {other['side'].upper()} — skipped to prevent Delta position netting."
+                        )
+                        self.store.update_sleeve(tf, last_processed_bar=sig.bar_time)
+                        return
 
             risk_pct = self.risk_cfg["long_risk"] if sig.signal_side == "buy" else self.risk_cfg["short_risk"]
             lots = compute_lot_size(
@@ -410,15 +514,26 @@ class LiqMomBot:
 
             order_id: Optional[int] = None
             if not self.dry_run:
-                order = self.client.place_post_only_entry(
-                    product_id=self.product_id,
-                    side=sig.signal_side,
-                    size=lots,
-                    limit_price=lim_str,
-                    hard_sl_price=sl_str,
-                    client_order_id=cid,
-                )
-                order_id = int(order["id"])
+                try:
+                    order = self.client.place_post_only_entry(
+                        product_id=self.product_id,
+                        side=sig.signal_side,
+                        size=lots,
+                        limit_price=lim_str,
+                        hard_sl_price=sl_str,
+                        client_order_id=cid,
+                    )
+                    order_id = int(order["id"])
+                except DeltaAPIError as exc:
+                    err_l = str(exc).lower()
+                    if any(k in err_l for k in ("post_only", "post only", "immediate", "would match", "cross")):
+                        self.notifier.send(
+                            f"ℹ️ <b>[{tf.upper()}] Post-Only Limit Rejected</b> @ ${lim_str} "
+                            f"(price already crossed limit; signal skipped cleanly)."
+                        )
+                        self.store.update_sleeve(tf, last_processed_bar=sig.bar_time)
+                        return
+                    raise
 
             self.store.update_sleeve(
                 tf,
@@ -430,7 +545,9 @@ class LiqMomBot:
                 hard_sl=float(sl_str),
                 peak_fav=float(lim_str),
                 trail_active=0,
+                trail_sl=0.0,
                 bars_held=0,
+                entry_bar_time=0,
                 pending_order_id=order_id,
                 pending_bar_time=sig.bar_time,
                 last_processed_bar=sig.bar_time,
@@ -446,7 +563,7 @@ class LiqMomBot:
         self.store.update_sleeve(tf, last_processed_bar=sig.bar_time)
 
     def run_once(self, force: bool = False) -> None:
-        for tf in ("4h", "6h"):
+        for tf in self.active_sleeves:
             try:
                 self.process_sleeve(tf, force=force)
             except Exception as exc:
